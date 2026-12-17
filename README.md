@@ -4,7 +4,7 @@ The Barotrauma dedicated server for [Flux](https://runonflux.io), as
 `runonflux/barotrauma-server-flux`. The game's native Linux server (Steam app 1026340, anonymous
 download), installed and updated with SteamCMD on every start, under a supervisor that:
 
-- writes `serversettings.xml` (all 124 settings, plus the campaign block), `clientpermissions.xml`,
+- writes `serversettings.xml` (about 120 settings, plus the campaign block), `clientpermissions.xml`,
   `bannedplayers.xml` and the mod list in `config_player.xml` from the environment and from the
   hub's panel, so nobody edits a file
 - keeps the settings, permissions, bans, campaign saves and mods on the data volume (links from the
@@ -33,13 +33,16 @@ Spec: `g:/mnt/barotrauma/data|ml:server:/mnt/barotrauma/server`.
 
 ## Ports
 
-One UDP port, the game's (Lidgren). `BT_PORT` (default 27015) is written into `serversettings.xml` as
-`port`, and `queryport` is the next one (used for the Steam listing when the server is public). The
-server advertises the port it binds, so the **public port and the container port must be the same
-number** (the hub rolls one at deploy time and passes it as `BT_PORT`).
+Two consecutive UDP ports. The game's (Lidgren) is `BT_PORT` (default 27015), written into
+`serversettings.xml` as `port`; `queryport` is the next one (27016). With `BT_PUBLIC=true` the server
+opens an A2S query socket on the query port (measured: it answers `A2S_INFO` with the name, players
+and max), which is the Steam listing, so a listed server needs **both** ports reachable. The server
+advertises the ports it binds, so each public port and its container port must be the same number
+(the spec fixes 27015/27016; the hub can roll a consecutive pair at deploy time and passes the first as
+`BT_PORT`).
 
-There is no A2S: the server answers no query on either port (measured), so the hub reads the state
-from the container.
+`flux-bt status` also reports `queryPlayers`, that query's own player count (only while the server is
+listed); the restart gate and the hub use the larger of it and the roster read off the log.
 
 ## Environment
 
@@ -84,7 +87,7 @@ Commands, run through appexec. Each prints one JSON document.
 | `flux-bt reset-settings` | every setting back to the game's defaults on the next start (backup first; keeps the password in force, the admins, bans, campaigns and mods; the deployment's initial values apply again) |
 | `flux-bt saves` / `save-delete <name>` | the campaigns (a backup is made before one is deleted) |
 | `flux-bt admins` / `set-admins '<json>'` | accounts with a permission preset, bans, the presets (from the game's own `permissionpresets.xml`), and the players seen. Every SteamID64 is a STRING (above 2^53) |
-| `flux-bt mods` / `mod-install <zip>` / `mod-enable <dir> on\|off` / `mod-remove <dir>` | local mods (`filelist.xml`). Archives over 512 MB unpacked are refused; paths leaving the folder are refused |
+| `flux-bt mods` / `mod-install <zip>` / `mod-enable <dir> on\|off` / `mod-remove <dir>` | local mods (`filelist.xml`). Archives over 512 MB unpacked are refused; absolute, `..`, empty-segment and backslash paths and symlink entries are refused |
 | `flux-bt workshop-add <id or URL>` / `workshop-enable <id> on\|off` / `workshop-remove <id>` | Steam Workshop mods; the id is checked against Steam's public API (must be a Barotrauma item). Downloaded at the next start |
 | `flux-bt restart` | a restart in place (how the panel applies the above): returns at once, the supervisor stops the server and starts it again |
 | `flux-bt backups` / `restore <name>` | the backups (name, size, time, why, saves); a restore on the next start, after a safety backup, the server restarted now |
@@ -100,7 +103,7 @@ owner made in the game's own settings screen survives.
 - Install 236 MB. Up in ~4 s on a started image; ~230 MB RAM and ~1% of a core with nobody on.
 - `SIGTERM` exits in 0.3-0.7 s (143), **without writing anything**: the game saves a campaign at the
   end of a round, not on quit. The backups and the panel's wait-for-empty protect it.
-- One UDP socket (the game port, dual-stack). No A2S reply on either port.
+- A UDP socket on the game port (dual-stack) and, with `IsPublic=true`, an A2S query socket on port+1.
 - No console: stdin is ignored (a pipe, a FIFO, `-simpleio`), and with a pty the server asks the
   terminal for the cursor position and waits. Admins act in game.
 - Output redirected to a file is plain text (no cursor drawing).
@@ -120,4 +123,8 @@ owner made in the game's own settings screen survives.
 
 ## Versions
 
-- **1.0.0** (unreleased): first release.
+- **1.0.1**: a mod zip can no longer write outside its folder (`Mod//abs/path`); the roster survives the log being
+  emptied and `status` reads the log incrementally; `docker stop` during a failing SteamCMD is a clean stop; clearing
+  `BT_PASSWORD` in the deployment opens the server; panel saves are serialised (flock); daily restart across DST;
+  a campaign's `_CharacterData.xml` is listed and deleted with it; flat mod zips are named for the mod.
+- **1.0.0**: first release.

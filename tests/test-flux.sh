@@ -39,6 +39,10 @@ check "restart time words refused" "1" "$(status flux_restart_time noon)"
 check "next 05:00 after noon is tomorrow" "$((1791720000 - 43200 + 86400 + 18000))" "$(flux_next_daily 1791720000 05:00)"
 check "next 13:30 after noon is today" "$((1791720000 + 5400))" "$(flux_next_daily 1791720000 13:30)"
 check "the time is the zone's (Lisbon is UTC+1 in October)" "$((1791720000 + 5400 - 3600))" "$(TZ=Europe/Lisbon flux_next_daily 1791720000 13:30)"
+dst_now="$(TZ=Europe/Stockholm date -d 2026-10-25T00:40:00 +%s)"
+check "on the 25-hour day the restart is not run again at once" "$((dst_now + 1490 * 60))" "$(TZ=Europe/Stockholm flux_next_daily "${dst_now}" 00:30)"
+dst_now="$(TZ=Europe/Stockholm date -d 2027-03-28T00:10:00 +%s)"
+check "a time skipped by spring-forward still fires" "$((dst_now + 140 * 60))" "$(TZ=Europe/Stockholm flux_next_daily "${dst_now}" 02:30)"
 
 # --- Restart budget ----------------------------------------------------------------------------
 check "old restarts drop out of the window" "950 990" "$(flux_restarts_in_window 1000 100 800 950 990)"
@@ -319,9 +323,9 @@ bt set-settings '{"password": "newpw"}' >/dev/null
 rm -rf "${data}/flux/backups"; bt reset-settings >/dev/null 2>&1; bt apply >/dev/null
 check "a saved, unapplied password survives a reset" "newpw" "$(attr "${cfg}" password)"
 # The deployment's password does not come back over the panel's after a reset.
-BT_PASSWORD=envpw bt apply >/dev/null
-bt set-settings '{"password": "panelpw"}' >/dev/null; BT_PASSWORD=envpw bt apply >/dev/null
-rm -rf "${data}/flux/backups"; bt reset-settings >/dev/null 2>&1; BT_PASSWORD=envpw bt apply >/dev/null
+bt BT_PASSWORD=envpw apply >/dev/null
+bt set-settings '{"password": "panelpw"}' >/dev/null; bt BT_PASSWORD=envpw apply >/dev/null
+rm -rf "${data}/flux/backups"; bt reset-settings >/dev/null 2>&1; bt BT_PASSWORD=envpw apply >/dev/null
 check "a reset keeps the panel's password over the deployment's" "panelpw" "$(attr "${cfg}" password)"
 # A broken file does not lose its password.
 printf '<serversettings password="secret&amp;1" ' >"${cfg}"
@@ -338,6 +342,32 @@ check "a range list is accepted" "0" "$(status bt set-settings '{"server": {"All
 check "patdown is a choice" "2" "$(status bt set-settings '{"campaign": {"PatdownProbability": "Lots"}}')"
 check "a valid patdown is accepted" "0" "$(status bt set-settings '{"campaign": {"PatdownProbability": "High"}}')"
 bt reset-settings >/dev/null 2>&1
+
+# Clearing the deployment's password opens the server again; a password the panel set instead is left alone.
+rm -rf "${data}/flux/backups"; bt reset-settings >/dev/null 2>&1; bt set-settings '{"password": ""}' >/dev/null; bt apply >/dev/null
+bt BT_PASSWORD=abc apply >/dev/null
+check "the deployment's password is applied" "abc" "$(attr "${cfg}" password)"
+bt BT_PASSWORD= apply >/dev/null
+check "cleared in the deployment: the server is open" "None" "$(attr "${cfg}" password)"
+bt BT_PASSWORD=abc apply >/dev/null
+bt set-settings '{"password": "mine"}' >/dev/null; bt BT_PASSWORD=abc apply >/dev/null
+bt BT_PASSWORD= apply >/dev/null
+check "a panel password survives the deployment's being cleared" "mine" "$(attr "${cfg}" password)"
+rm -rf "${data}/flux/backups"; bt reset-settings >/dev/null 2>&1; bt apply >/dev/null
+
+# Ten panel saves at once: none is lost.
+bt reset-settings >/dev/null 2>&1; bt apply >/dev/null
+pids=()
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  bt set-settings "{\"server\": {\"KickAFKTime\": $((i * 10))}, \"campaign\": {\"MaxMissionCount\": $((i % 3 + 1))}}" >/dev/null &
+  pids+=($!)
+done
+wait "${pids[@]}"
+check "parallel saves all land" "True" "$(bt settings | python3 -c 'import json,sys;d=json.load(sys.stdin)["pending"];print("KickAFKTime" in d["server"] and "MaxMissionCount" in d["campaign"])')"
+bt set-admins '{"admins": []}' >/dev/null &
+bt set-settings '{"server": {"MaxPlayers": 3}}' >/dev/null &
+wait
+bt reset-settings >/dev/null 2>&1; bt apply >/dev/null
 
 # The server log stays on: the supervisor and the roster read it.
 check "SaveServerLogs is not the panel's" "2" "$(status bt set-settings '{"server": {"SaveServerLogs": "False"}}')"
@@ -362,6 +392,14 @@ check "the roster has who is on" "Bob The Engineer" "$(bt status | jout players.
 check "and only them" "1" "$(bt status | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["players"]))')"
 check "the version is read from the banner" "1.15.40.0" "$(bt status | jout version)"
 check "players seen are remembered" "0" "$(status python3 -c 'import json,sys;sys.exit(0 if "Alice" in json.load(open(sys.argv[1])) or "Bob The Engineer" in json.load(open(sys.argv[1])) else 1)' "${data}/flux/players-seen.json")"
+# The supervisor empties the log in place when it grows too big: who is on must not vanish with it.
+: >"${tmp}/flux-log-rotated"
+: >"${log}"
+check "the roster survives the log being emptied on purpose" "Bob The Engineer" "$(bt status | jout players.0)"
+printf '[12/17/2026 17:00:00] Dave has joined the server.\n' >>"${log}"
+check "and new joins add to it" "2" "$(bt status | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["players"]))')"
+printf '[12/17/2026 17:00:10] Dave has left the server.\n' >>"${log}"
+check "and leaves still count" "1" "$(bt status | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["players"]))')"
 bt state stopped >/dev/null
 check "nobody is on when it is stopped" "0" "$(bt status | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["players"]))')"
 
@@ -374,8 +412,12 @@ check "saves are listed" "1" "$(bt saves | python3 -c 'import json,sys;print(len
 check "by name" "Crew One.save" "$(bt saves | jout saves.0.name)"
 check "a path is refused" "2" "$(status bt save-delete '../x.save')"
 check "a non-save is refused" "2" "$(status bt save-delete notes.txt)"
+echo crew >"${saves}/Crew One_CharacterData.xml"
+check "a save says it has its crew file" "True" "$(bt saves | jout saves.0.characters)"
 check "deleting a save" "0" "$(status bt save-delete 'Crew One.save')"
 check "removes it" "1" "$(status test -f "${saves}/Crew One.save")"
+check "and its crew file with it" "1" "$(status test -f "${saves}/Crew One_CharacterData.xml")"
+
 check "after a backup of it" "1" "$(bt backups | python3 -c 'import json,sys;print(sum(1 for b in json.load(sys.stdin)["backups"] if "Crew One.save" in b["saves"]))')"
 
 # Mods.
@@ -407,6 +449,16 @@ check "on puts it back" "1" "$(grep -c 'CoolMod' "${data}/Config/config_player.x
 check "the game's core package is untouched" "1" "$(grep -c 'Vanilla.xml' "${data}/Config/config_player.xml")"
 python3 -c 'import zipfile; z=zipfile.ZipFile("'"${tmp}"'/evil.zip","w"); z.writestr("../../escape/filelist.xml","{}")'
 check "an archive leaving the folder is refused" "2" "$(status bt mod-install "${tmp}/evil.zip")"
+python3 -c 'import zipfile; z=zipfile.ZipFile("'"${tmp}"'/abs.zip","w"); z.writestr("Mod/filelist.xml","{}"); z.writestr("Mod//tmp/flux-zipslip-proof","x")'
+check "an absolute path after the folder is refused" "2" "$(status bt mod-install "${tmp}/abs.zip")"
+check "and nothing was written there" "1" "$(status test -e /tmp/flux-zipslip-proof)"
+python3 -c 'import zipfile; z=zipfile.ZipFile("'"${tmp}"'/bs.zip","w"); z.writestr("Mod/filelist.xml","{}"); z.writestr("Mod\\..\\x","x")'
+check "a backslash path is refused" "2" "$(status bt mod-install "${tmp}/bs.zip")"
+python3 -c 'import zipfile,shutil; z=zipfile.ZipFile("'"${tmp}"'/1734000000001-Flat.zip","w"); z.writestr("filelist.xml","<contentpackage name=\"Flat\"/>")'
+cp "${tmp}/1734000000001-Flat.zip" "${tmp}/1734000000002-Flat.zip"
+check "a flat zip is named for the mod, not the upload time" "Flat" "$(bt mod-install "${tmp}/1734000000001-Flat.zip" | jout dir)"
+check "so a second upload of it is refused" "2" "$(status bt mod-install "${tmp}/1734000000002-Flat.zip")"
+bt mod-remove Flat >/dev/null
 python3 -c 'import zipfile; z=zipfile.ZipFile("'"${tmp}"'/nomod.zip","w"); z.writestr("readme.txt","hi")'
 check "an archive without a filelist.xml is refused" "2" "$(status bt mod-install "${tmp}/nomod.zip")"
 check "a mod name with a slash is refused" "2" "$(status bt mod-remove '../flux')"

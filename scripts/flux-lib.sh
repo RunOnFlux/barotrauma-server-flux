@@ -152,15 +152,25 @@ flux_restart_time() {
 }
 
 # $1 = now (epoch seconds), $2 = HH:MM in the container's time zone (TZ; UTC when unset). Prints
-# the epoch of the next time it is $2: today when that is still ahead, tomorrow otherwise. Through
-# `date`, so a daylight-saving change is the zone's, not an hour off.
+# the epoch of the next time it is $2: today when that is still ahead, else the next calendar day.
+# Whole CALENDAR days are stepped (a day is not always 86400 s), and a time that does not exist on a
+# spring-forward day is taken as that many hours and minutes after midnight, so it still fires.
 flux_next_daily() {
-  local now="$1" at
-  at="$(date -d "$(date -d "@${now}" +%F) $2" +%s 2>/dev/null)" || return 1
-  if [ "${at}" -le "${now}" ]; then
-    at="$(date -d "$(date -d "@$((now + 86400))" +%F) $2" +%s 2>/dev/null)" || return 1
-  fi
-  printf '%s' "${at}"
+  local now="$1" hhmm="$2" today day at midnight d h m
+  today="$(date -d "@${now}" +%F)" || return 1
+  h=$((10#${hhmm%%:*})) m=$((10#${hhmm##*:}))
+  for d in 0 1 2 3; do
+    day="$(date -d "${today} +${d} day" +%F 2>/dev/null)" || return 1
+    if ! at="$(date -d "${day} ${hhmm}" +%s 2>/dev/null)"; then
+      midnight="$(date -d "${day} 00:00" +%s 2>/dev/null)" || return 1
+      at=$((midnight + h * 3600 + m * 60))
+    fi
+    if [ "${at}" -gt "${now}" ]; then
+      printf '%s' "${at}"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # ---------------------------------------------------------------------------------------------

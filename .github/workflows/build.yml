@@ -143,10 +143,12 @@ jobs:
           set -euo pipefail
           tested="${IMAGE_NAME}:${{ github.sha }}"
           tags=(latest "${{ needs.check.outputs.revision }}")
-          if docker manifest inspect "${IMAGE_NAME}:${VERSION}" >/dev/null 2>&1; then
+          if docker manifest inspect "${IMAGE_NAME}:${VERSION}" >/dev/null 2>/tmp/manifest.err; then
             echo "::warning::${IMAGE_NAME}:${VERSION} already exists and is not rewritten; bump VERSION to publish a new version tag"
-          else
+          elif grep -qiE 'no such manifest|manifest unknown|not found' /tmp/manifest.err; then
             tags+=("${VERSION}")
+          else
+            echo "::warning::could not tell whether ${IMAGE_NAME}:${VERSION} exists ($(head -c 200 /tmp/manifest.err)); not publishing the version tag"
           fi
           for tag in "${tags[@]}"; do
             docker tag "${tested}" "${IMAGE_NAME}:${tag}"

@@ -472,6 +472,7 @@ def apply_settings(notes):
     for variable, section, attr, _kind in ENV_SETTINGS:
         if not env_set(variable):
             seeds.pop(f"{section}.{attr}", None)
+    previous_password = seeds.get("password")
     if not env_set("BT_PASSWORD"):
         seeds.pop("password", None)
     camp = campaign_node(root)
@@ -504,6 +505,11 @@ def apply_settings(notes):
             root.set("password", value)
             seeds["password"] = value
             seeded += 1
+    elif previous_password and root.get("password") == previous_password:
+        # The deployment's password was cleared (BT_PASSWORD now empty): the server it opened is open again,
+        # unless the owner has since set a different one in the panel (then the file no longer holds the old one).
+        del root.attrib["password"]
+        notes.append("settings: the deployment's password was cleared, the server is open")
     if password is not None:
         root.set("password", clean_password(password))
     # The deploy's. A container has no router to open: UPnP is off. The query port is the next one.
@@ -829,9 +835,73 @@ def roster(lines):
     return list(players)
 
 
+ROSTER_ROTATED = os.path.join(os.path.dirname(ROSTER_CACHE), "flux-log-rotated")
+ROSTER_MAX_READ = 8 * 1024 * 1024
+
+
+def roster_state(state):
+    """(players, version) read INCREMENTALLY: only the log bytes written since the last call are parsed, and the
+    answer survives the log being emptied in place by the supervisor's capper (it leaves a marker first), so a
+    server with players on it never looks empty. A new session (generation) or a replaced log starts over."""
+    cache = read_json(ROSTER_CACHE, {}) or {}
+    cache = cache if isinstance(cache, dict) else {}
+    gen = state.get("generation", 0)
+    try:
+        size = os.path.getsize(GAME_LOG)
+        with open(GAME_LOG, "rb") as f:
+            head = f.read(256).hex()
+    except OSError:
+        return [], cache.get("version") if cache.get("gen") == gen else None
+    players = cache.get("players") if isinstance(cache.get("players"), dict) else {}
+    offset = cache.get("offset") if isinstance(cache.get("offset"), int) else 0
+    version = cache.get("version")
+    if cache.get("gen") != gen:
+        players, offset, version = {}, 0, None
+    elif size < offset:
+        if os.path.exists(ROSTER_ROTATED):
+            offset = 0  # emptied by the capper: who was on still is
+        else:
+            players, offset, version = {}, 0, None  # replaced by a shorter log
+    elif offset and cache.get("head") and head[:len(cache["head"])] != cache["head"][:len(head)] and size >= 256:
+        players, offset, version = {}, 0, None  # a different log
+    try:
+        os.remove(ROSTER_ROTATED)
+    except OSError:
+        pass
+    start = max(offset, size - ROSTER_MAX_READ)
+    try:
+        with open(GAME_LOG, "rb") as f:
+            f.seek(start)
+            chunk = f.read(size - start)
+    except OSError:
+        chunk = b""
+    cut = chunk.rfind(b"\n") + 1  # a half-written last line waits for the next call
+    lines = chunk[:cut].decode("utf-8", errors="replace").splitlines()
+    now = int(time.time())
+    for line in lines:
+        text = RICH_RE.sub("", line).strip()
+        m = JOIN_RE.match(text)
+        if m:
+            players[clean_name(m.group(1))] = now
+            continue
+        for rx in LEAVE_RES:
+            m = rx.match(text)
+            if m:
+                players.pop(clean_name(m.group(1)), None)
+                break
+        if version is None:
+            v = VERSION_RE.search(line)
+            if v:
+                version = v.group(1)
+    write_json(ROSTER_CACHE, {"gen": gen, "offset": start + cut, "players": players, "version": version, "head": head[:64]}, indent=None)
+    return list(players), version
+
+
 def remember_players(names):
     seen = read_json(SEEN_FILE, {}) or {}
     now = int(time.time())
+    if names and all(n in seen for n in names) and all(now - seen[n] < 300 for n in names):
+        return seen  # nothing new: no write on the synced volume for every poll
     for n in names:
         seen[n] = now
     if len(seen) > SEEN_MAX:
@@ -900,14 +970,15 @@ def query_players(port):
 
 def cmd_status():
     state = read_json(STATE_FILE, {}) or {}
-    lines = read_log()
-    players = roster(lines) if state.get("state") == "running" else []
+    players, log_version = roster_state(state)
+    if state.get("state") != "running":
+        players = []
     if players:
         remember_players(players)
     out({"state": state.get("state", "stopped"), "message": state.get("message"), "since": state.get("since"),
          "generation": state.get("generation", 0), "image": state.get("image"),
          "nextRestart": state.get("nextRestart"), "updateWaiting": state.get("updateWaiting"),
-         "players": players, "version": game_version(lines), "build": installed_build(),
+         "players": players, "version": log_version or game_version([]), "build": installed_build(),
          "queryPlayers": query_players(game_port()) if state.get("state") == "running" else None,
          "server": settings_summary(), "pending": pending_changes(state)})
 
@@ -931,7 +1002,7 @@ def cmd_connect():
 
 def schema_row(spec):
     row = {"type": spec["type"]}
-    for key in ("min", "max", "choices", "limit"):
+    for key in ("min", "max", "choices", "limit", "pattern", "hint"):
         if key in spec:
             row[key] = spec[key]
     return row
@@ -1039,7 +1110,8 @@ def cmd_saves():
         p = os.path.join(SAVES_DIR, n)
         if os.path.isfile(p) and n.endswith(".save"):
             st = os.stat(p)
-            rows.append({"name": n, "size": st.st_size, "time": int(st.st_mtime)})
+            crew = os.path.join(SAVES_DIR, n[: -len(".save")] + "_CharacterData.xml")
+            rows.append({"name": n, "size": st.st_size, "time": int(st.st_mtime), "characters": os.path.isfile(crew)})
     rows.sort(key=lambda r: -r["time"])
     out({"saves": rows, "path": os.path.relpath(SAVES_DIR, DATA_DIR)})
 
@@ -1058,6 +1130,14 @@ def cmd_save_delete(name):
     if made is not True:
         fail("no backup could be made before deleting, so the save was kept", 3)
     os.remove(path)
+    # The crew's file the game keeps beside it ("<name>_CharacterData.xml", and its numbered backups).
+    stem = name[: -len(".save")]
+    for extra in os.listdir(SAVES_DIR):
+        if extra == f"{stem}_CharacterData.xml" or (extra.startswith(f"{stem}_CharacterData") and extra[len(f"{stem}_CharacterData"):].startswith(".backup")):
+            try:
+                os.remove(os.path.join(SAVES_DIR, extra))
+            except OSError:
+                pass
     out({"ok": True})
 
 
@@ -1169,14 +1249,19 @@ def cmd_mod_install(archive):
         fail("not a zip archive", 2)
     with z:
         names = z.namelist()
-        if any(n.startswith("/") or ".." in n.split("/") for n in names):
+        # Every name must stay inside the folder it is unpacked into: no absolute path, no "..", no empty
+        # segment ("Mod//etc/x" would make os.path.join forget the staging folder), no backslash or drive.
+        if any(n.startswith("/") or "//" in n or "\\" in n or re.match(r"^[A-Za-z]:", n) or ".." in n.split("/") or "\x00" in n for n in names):
             fail("unsafe paths in the archive", 2)
         if sum(i.file_size for i in z.infolist()) > MOD_MAX_BYTES:
             fail("the unpacked mod is over the size limit", 2)
         roots = sorted({n.split("/")[0] for n in names if "/" in n})
         flat = "filelist.xml" in names
         if flat:
-            folder = re.sub(r"[^A-Za-z0-9._ -]", "_", os.path.splitext(os.path.basename(archive))[0])[:60] or "mod"
+            # The hub stores an upload as "<epoch>-<name>.zip": the folder is named for the mod, so uploading the
+            # same mod twice is "already installed" rather than a second copy.
+            stem = re.sub(r"^\d{10,}-", "", os.path.splitext(os.path.basename(archive))[0])
+            folder = re.sub(r"[^A-Za-z0-9._ -]", "_", stem)[:60] or "mod"
             prefix = ""
         elif len(roots) == 1 and f"{roots[0]}/filelist.xml" in names:
             folder = re.sub(r"[^A-Za-z0-9._ -]", "_", roots[0])[:60]
@@ -1191,7 +1276,11 @@ def cmd_mod_install(archive):
             for info in z.infolist():
                 if not info.filename.startswith(prefix) or info.is_dir():
                     continue
+                if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    continue  # a symlink in an archive is never unpacked
                 dest = os.path.join(staging, info.filename[len(prefix):])
+                if os.path.commonpath([os.path.realpath(staging), os.path.realpath(dest)]) != os.path.realpath(staging):
+                    fail("unsafe paths in the archive", 2)
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 with z.open(info) as src, open(dest, "wb") as dst:
                     shutil.copyfileobj(src, dst)
@@ -1405,6 +1494,12 @@ def cmd_backup(why, force=None, protect=None):
         print(f"# backup ({why}) skipped: the newest is {(now - backup_time(names[0])) // 60} min old")
         return None
     os.makedirs(BACKUP_DIR, exist_ok=True)
+    for leftover in os.listdir(BACKUP_DIR):  # a backup killed half-way leaves its .part
+        if leftover.endswith(".part") and now - os.path.getmtime(os.path.join(BACKUP_DIR, leftover)) > 3600:
+            try:
+                os.remove(os.path.join(BACKUP_DIR, leftover))
+            except OSError:
+                pass
     name = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)) + "-barotrauma.tar.gz"
     if name in names and force == "force":
         # A forced backup (before something is deleted) must hold the files as they are NOW: wait the second out.
@@ -1417,7 +1512,8 @@ def cmd_backup(why, force=None, protect=None):
     out_path = os.path.join(BACKUP_DIR, name)
     try:
         # Python's tarfile, not tar: GNU tar exits 1 for "file changed as we read it".
-        with tarfile.open(out_path + ".part", "w:gz") as t:
+        part = f"{out_path}.{os.getpid()}.part"
+        with tarfile.open(part, "w:gz") as t:
             def no_links(info):
                 # A link in a backup could never be restored (and could point anywhere): left out.
                 return None if info.issym() or info.islnk() else info
@@ -1429,10 +1525,10 @@ def cmd_backup(why, force=None, protect=None):
                 t.add(WORKSHOP_FILE, arcname="workshop.json")
             if os.path.isfile(MODS_STATE_FILE):
                 t.add(MODS_STATE_FILE, arcname="mods.json")
-        os.replace(out_path + ".part", out_path)
+        os.replace(part, out_path)
     except (OSError, tarfile.TarError) as e:
         try:
-            os.remove(out_path + ".part")
+            os.remove(part)
         except OSError:
             pass
         print(f"# WARN backup ({why}) failed: {e}")
@@ -1458,7 +1554,10 @@ def cmd_backup(why, force=None, protect=None):
 def cmd_backup_panel(why="panel", force=None):
     """The panel's "Back up now": the notes, then one JSON line saying what happened."""
     made = cmd_backup(why, force)
-    out({"ok": made is not False, "made": made is True})
+    if made is False:
+        out({"ok": False, "made": False, "error": "The backup could not be made (is the disk full?)."})
+        sys.exit(1)
+    out({"ok": True, "made": made is True})
 
 
 def cmd_backups():
@@ -1581,6 +1680,9 @@ def cmd_update_skip(build):
     sys.exit(0 if recent else 1)
 
 
+LOCKED_COMMANDS = {"apply", "set-settings", "reset-settings", "set-admins"}
+
+
 def main(argv):
     if not argv:
         print(__doc__, file=sys.stderr)
@@ -1625,6 +1727,17 @@ def main(argv):
     if len(rest) not in allowed:
         print(__doc__, file=sys.stderr)
         return 64
+    lock = None
+    if cmd in LOCKED_COMMANDS:
+        # One writer of the settings, the admin edits and the seeds at a time: two panel saves in a row (or a save
+        # while the supervisor applies) would otherwise lose one of them.
+        try:
+            import fcntl
+            os.makedirs(STATE_DIR, exist_ok=True)
+            lock = open(os.path.join(STATE_DIR, ".lock"), "w")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            lock = None
     try:
         fn(*rest)
     except SystemExit:

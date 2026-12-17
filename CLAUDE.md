@@ -54,8 +54,8 @@ A change to what the image does bumps `VERSION` and gets a line under "Versions"
   file the server wrote first is moved across once. The links survive the server's own writes.
 - **Barotrauma does not save on SIGTERM**: a campaign is written at the end of a round. Do not
   promise a save on stop anywhere (README, hub copy).
-- **No console, no A2S.** Liveness and the roster come from the container (state.json, the game
-  log). The roster parser reads the game's own message texts and is untested with a real client.
+- **No console.** With `IsPublic=true` there IS an A2S query socket on port+1 (`queryPlayers`). Liveness and the
+  roster come from the container (state.json, the game log, cached incrementally in `ROSTER_CACHE`). The roster parser reads the game's own message texts and is untested with a real client.
 - **A mod is loaded only if it is listed in config_player.xml's `<regularpackages>`.** `apply_mods`
   owns that list: local mods that are on (`LocalMods/<dir>/filelist.xml`, relative) and Workshop mods
   that are on and downloaded (absolute path). "Off" means "not listed"; the folder stays.

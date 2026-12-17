@@ -115,7 +115,7 @@ update_server() {
       flux_log "server build $(flux_installed_build "${acf}")"
       return 0
     fi
-    [ "${terminating}" = "1" ] && return 1
+    [ "${terminating}" = "1" ] && return 2
     if grep -aqE "state is 0x6( |$)" /tmp/steamcmd.log && [ "${fresh}" = "0" ] && [ -f "${acf}" ]; then
       # An update from build A to B needs A's depot manifests (SteamCMD's depotcache, see the top).
       # When they are gone Steam will NOT hand an old manifest to an anonymous login, and neither
@@ -131,7 +131,10 @@ update_server() {
       validate="validate"
     fi
     flux_log "WARN steamcmd failed (attempt ${attempt}/5): $(grep -aE 'ERROR|Error|error' /tmp/steamcmd.log | tail -2 | tr '\n' ' ')retrying in 5s${validate:+ with validate}"
-    sleep 5
+    # A stop (SIGTERM) during the wait ends it at once: a stop is not a failed install.
+    sleep 5 &
+    wait $! 2>/dev/null
+    [ "${terminating}" = "1" ] && return 2
   done
   # The fresh install did not finish: put the old build's record back, so the update watch still
   # knows which build is running.
@@ -238,6 +241,9 @@ log_capper() {
     size="$(stat -c %s "${current}" 2>/dev/null || echo 0)"
     if [ "${size}" -gt "${FLUX_GAME_LOG_MAX_BYTES}" ] 2>/dev/null; then
       tail -c 5242880 "${current}" >"${FLUX_GAME_LOG_DIR}/$(date -u +%Y%m%d-%H%M%S)-server.log" 2>/dev/null
+      # Read who is on (the roster is cached) before the log is emptied, and say it was emptied on purpose.
+      python3 /opt/flux/fluxbt.py status >/dev/null 2>&1
+      : >"${FLUX_ROSTER_ROTATED:-/tmp/flux-log-rotated}"
       : >"${current}"
       flux_prune "${FLUX_GAME_LOG_DIR}" '*-server.log' "${FLUX_GAME_LOG_KEEP}"
       flux_log "the game log reached $((size / 1048576)) MB: rotated"
@@ -306,7 +312,10 @@ start_generation() {
   generation=$((generation + 1))
   rm -f "${FLUX_RESTART_MARKER}"
 
-  update_server || return 1
+  local updated=0
+  update_server || updated=$?
+  [ "${updated}" = "2" ] && return 2
+  [ "${updated}" != "0" ] && return 1
   while IFS= read -r line; do flux_log "${line#\# }"; done < <(bt update-check 2>&1)
   [ "${terminating}" = "1" ] && return 2
   link_files

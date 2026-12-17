@@ -4,7 +4,7 @@ Everything below needs the game client; the image tests cannot cover it. Run it 
 started from this image (a local `docker run` or a test deployment), with `BT_PUBLIC=true`.
 
 1. **Join.** Join by IP and port. Then with `BT_PASSWORD` set: wrong password refused, right one accepted.
-2. **Roster.** With one or two players in, `flux-bt state` must list them in `players`
+2. **Roster.** With one or two players in, `flux-bt status` must list them in `players`
    (the update and daily restarts wait for an empty server on this). If it stays empty, the log lines
    do not reach stdout: send me `current.log` (`/mnt/barotrauma/server/flux-logs/`).
    The restart gate also uses `queryPlayers` (the Steam query's count), but that only answers while
