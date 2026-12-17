@@ -100,6 +100,7 @@ GAME_LOG = os.environ.get("FLUX_GAME_LOG", os.path.join(SERVER_DIR, "flux-logs",
 ROSTER_CACHE = os.environ.get("FLUX_ROSTER_CACHE", "/tmp/flux-roster.json")
 BACKUP_DIR = os.environ.get("FLUX_BACKUP_DIR", os.path.join(STATE_DIR, "backups"))
 BACKUP_INDEX = os.path.join(BACKUP_DIR, "index.json")
+BACKUP_META = os.path.join(BACKUP_DIR, "meta.json")  # per backup: its campaigns and whether the local mods are in it
 RESTORE_FILE = os.path.join(STATE_DIR, "restore-pending.json")
 UPDATE_TARGET_FILE = os.path.join(STATE_DIR, "update-target.json")
 UPDATE_FAILED_FILE = os.path.join(STATE_DIR, "update-failed.json")
@@ -758,8 +759,36 @@ def apply_mods(notes):
     notes.append(f"mods: {len(paths)} on")
 
 
+WORKSHOP_LOCAL = os.path.join(SERVER_DIR, "flux-steam", "workshop-installed")
+
+
+def ensure_workshop_local():
+    """The Workshop mods are downloaded again on any node, so they are kept on the node's LOCAL volume (the ml:
+    server folder) and the game's WorkshopMods/Installed is a link to it: they are never copied into the synced
+    data volume (which would sync tens or hundreds of MB to every node on every update)."""
+    os.makedirs(WORKSHOP_LOCAL, exist_ok=True)
+    os.makedirs(os.path.dirname(WORKSHOP_DIR), exist_ok=True)
+    if os.path.islink(WORKSHOP_DIR):
+        if os.readlink(WORKSHOP_DIR) == WORKSHOP_LOCAL:
+            return
+        os.remove(WORKSHOP_DIR)
+    elif os.path.isdir(WORKSHOP_DIR):
+        for entry in os.listdir(WORKSHOP_DIR):  # what an earlier version copied there
+            dest = os.path.join(WORKSHOP_LOCAL, entry)
+            if os.path.exists(dest):
+                shutil.rmtree(os.path.join(WORKSHOP_DIR, entry), ignore_errors=True)
+            else:
+                shutil.move(os.path.join(WORKSHOP_DIR, entry), dest)
+        shutil.rmtree(WORKSHOP_DIR, ignore_errors=True)
+    os.symlink(WORKSHOP_LOCAL, WORKSHOP_DIR)
+
+
 def cmd_apply():
     notes = []
+    try:
+        ensure_workshop_local()
+    except OSError as e:
+        notes.append(f"WARN the Workshop folder could not be linked to the local volume: {e}")
     for directory in (CONFIG_DIR, GAME_FOLDER, SAVES_DIR, WORKSHOP_DIR, MODS_DIR, STATE_DIR):
         os.makedirs(directory, exist_ok=True)
     for step in (apply_settings, apply_admins, apply_mods):
@@ -1377,6 +1406,10 @@ def cmd_workshop_sync():
     items = [i for i in load_workshop()["items"] if i.get("enabled", True) and re.fullmatch(r"\d{6,12}", str(i.get("id")))]
     if not items:
         return
+    try:
+        ensure_workshop_local()
+    except OSError:
+        pass
     stage = os.path.join(SERVER_DIR, "flux-steam", "workshop")
     os.makedirs(stage, exist_ok=True)
     args = ["steamcmd", "+force_install_dir", stage, "+login", "anonymous"]
@@ -1392,6 +1425,8 @@ def cmd_workshop_sync():
         src = os.path.join(stage, "steamapps", "workshop", "content", WORKSHOP_APP, str(i["id"]))
         dst = os.path.join(WORKSHOP_DIR, str(i["id"]))
         if os.path.isfile(os.path.join(src, "filelist.xml")):
+            if os.path.isdir(dst) and dir_size(dst) == dir_size(src):
+                continue  # already in place and the same size: no copy
             shutil.rmtree(dst, ignore_errors=True)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copytree(src, dst)
@@ -1518,8 +1553,11 @@ def cmd_backup(why, force=None, protect=None):
                 # A link in a backup could never be restored (and could point anywhere): left out.
                 return None if info.issym() or info.islnk() else info
 
+            # The local mods are in a backup only when they are small: a big mod pack, kept ten times over on the
+            # synced volume, would fill the plan's disk. They can be uploaded again; the mod list is always in.
+            mods_in = os.path.isdir(MODS_DIR) and dir_size(MODS_DIR) <= env_int("FLUX_BACKUP_MODS_MAX_MB", 100) * 1024 * 1024
             for arc, src in (("Config", CONFIG_DIR), ("Saves", SAVES_DIR), ("Mods", MODS_DIR)):
-                if os.path.isdir(src):
+                if os.path.isdir(src) and (arc != "Mods" or mods_in):
                     t.add(src, arcname=arc, filter=no_links)
             if os.path.isfile(WORKSHOP_FILE):
                 t.add(WORKSHOP_FILE, arcname="workshop.json")
@@ -1547,6 +1585,11 @@ def cmd_backup(why, force=None, protect=None):
                 pass
             index.pop(old, None)
     write_json(BACKUP_INDEX, {k: v for k, v in index.items() if k in kept}, indent=None)
+    meta = read_json(BACKUP_META, {})
+    meta = meta if isinstance(meta, dict) else {}
+    meta[name] = {"saves": sorted(f for f in os.listdir(SAVES_DIR) if f.endswith(".save")) if os.path.isdir(SAVES_DIR) else [],
+                  "mods": bool(mods_in), "hadMods": os.path.isdir(MODS_DIR) and bool(os.listdir(MODS_DIR))}
+    write_json(BACKUP_META, {k: v for k, v in meta.items() if k in kept}, indent=None)
     print(f"# backup ({why}): flux/backups/{name}, {os.path.getsize(out_path) // 1024} KB")
     return True
 
@@ -1563,16 +1606,29 @@ def cmd_backup_panel(why="panel", force=None):
 def cmd_backups():
     index = read_json(BACKUP_INDEX, {})
     index = index if isinstance(index, dict) else {}
+    meta = read_json(BACKUP_META, {})
+    meta = meta if isinstance(meta, dict) else {}
     rows = []
+    changed = False
     for n in backup_files():
         p = os.path.join(BACKUP_DIR, n)
-        saves = []
-        try:
-            with tarfile.open(p) as t:
-                saves = sorted(os.path.basename(x) for x in t.getnames() if x.startswith("Saves/") and x.endswith(".save"))
-        except (OSError, tarfile.TarError):
-            pass
-        rows.append({"name": n, "size": os.path.getsize(p), "time": backup_time(n), "why": index.get(n), "saves": saves})
+        m = meta.get(n)
+        if not isinstance(m, dict):
+            # An older backup: read its archive once, then remember (a backup list is not a decompression of them all).
+            m = {"saves": [], "mods": False, "hadMods": False}
+            try:
+                with tarfile.open(p) as tf:
+                    names = tf.getnames()
+                m["saves"] = sorted(os.path.basename(x) for x in names if x.startswith("Saves/") and x.endswith(".save"))
+                m["mods"] = m["hadMods"] = any(x.startswith("Mods/") for x in names)
+            except (OSError, tarfile.TarError):
+                pass
+            meta[n] = m
+            changed = True
+        rows.append({"name": n, "size": os.path.getsize(p), "time": backup_time(n), "why": index.get(n),
+                     "saves": m.get("saves", []), "mods": bool(m.get("mods")), "modsLeftOut": bool(m.get("hadMods")) and not m.get("mods")})
+    if changed:
+        write_json(BACKUP_META, {k: v for k, v in meta.items() if k in {r["name"] for r in rows}}, indent=None)
     out({"backups": rows, "path": "flux/backups", "pending": (read_json(RESTORE_FILE, {}) or {}).get("backup")})
 
 
@@ -1605,18 +1661,31 @@ def cmd_do_restore():
     pending = read_json(RESTORE_FILE)
     if not isinstance(pending, dict):
         return
-    try:
-        os.remove(RESTORE_FILE)
-    except OSError:
-        pass
+
+    def done():
+        try:
+            os.remove(RESTORE_FILE)
+        except OSError:
+            pass
+
+    # The request stays until the restore has finished (or failed for good), so a container killed half-way retries
+    # it on the next start instead of dropping it; two tries at most, so a broken one cannot loop.
+    tries = int(pending.get("tries") or 0) + 1 if str(pending.get("tries") or 0).isdigit() else 1
+    if tries > 2:
+        print("# WARN restore: given up after two tries; nothing more is restored")
+        done()
+        return
+    write_json(RESTORE_FILE, {**pending, "tries": tries}, indent=None)
     name = pending.get("backup", "")
     src = os.path.join(BACKUP_DIR, name)
     if not BACKUP_NAME_RE.match(name) or not os.path.isfile(src):
         print(f"# WARN restore: {name} is not a backup; nothing restored")
+        done()
         return
     made = cmd_backup("before restoring " + name, "force", protect=name)
     if made is False:
         print(f"# WARN restore of {name} not done: the safety backup of what is there failed, so nothing was replaced")
+        done()
         return
     staging = tempfile.mkdtemp(dir=DATA_DIR, prefix=".flux-restore-")
     try:
@@ -1639,8 +1708,10 @@ def cmd_do_restore():
             except OSError:
                 pass
         print(f"# restored {name}")
+        done()
     except (OSError, tarfile.TarError, ValueError) as e:
         print(f"# WARN restore of {name} failed ({e}); nothing changed")
+        done()
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 

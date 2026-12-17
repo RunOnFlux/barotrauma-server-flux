@@ -369,6 +369,27 @@ bt set-settings '{"server": {"MaxPlayers": 3}}' >/dev/null &
 wait
 bt reset-settings >/dev/null 2>&1; bt apply >/dev/null
 
+# Local mods are in a backup only when small.
+mkdir -p "${data}/Mods/BackupProbe" && echo '<contentpackage name="BackupProbe"/>' >"${data}/Mods/BackupProbe/filelist.xml"
+rm -rf "${data}/flux/backups"
+bt backup mods-in force >/dev/null 2>&1
+check "a small mod set is in the backup" "True" "$(bt backups | jout backups.0.mods)"
+rm -rf "${data}/flux/backups"
+bt FLUX_BACKUP_MODS_MAX_MB=0 backup mods-out force >/dev/null 2>&1
+check "a big one is left out" "True" "$(bt backups | jout backups.0.modsLeftOut)"
+check "and the backup is still made" "1" "$(find "${data}/flux/backups" -name '*-barotrauma.tar.gz' | wc -l)"
+rm -rf "${data}/Mods/BackupProbe" "${data}/flux/backups"
+
+# Workshop mods live on the node's local volume; the game's folder is a link to it.
+wsdir="${data}/GameData/Daedalic Entertainment GmbH/Barotrauma/WorkshopMods/Installed"
+check "the Workshop folder is a link after apply" "0" "$(bt apply >/dev/null; status test -L "${wsdir}")"
+check "to the local volume" "${srv}/flux-steam/workshop-installed" "$(readlink "${wsdir}")"
+rm "${wsdir}"; mkdir -p "${wsdir}/123456" && echo x >"${wsdir}/123456/filelist.xml"
+bt apply >/dev/null
+check "a copy an older version made is moved to the local volume" "0" "$(status test -f "${srv}/flux-steam/workshop-installed/123456/filelist.xml")"
+check "and the folder is a link again" "0" "$(status test -L "${wsdir}")"
+rm -rf "${srv}/flux-steam/workshop-installed/123456"
+
 # The server log stays on: the supervisor and the roster read it.
 check "SaveServerLogs is not the panel's" "2" "$(status bt set-settings '{"server": {"SaveServerLogs": "False"}}')"
 cp "${cfg}" "${cfg}.keep"
@@ -495,6 +516,10 @@ oldest=20261201-120000-barotrauma.tar.gz
 bt FLUX_BACKUP_KEEP=3 restore "${oldest}" >/dev/null
 bt FLUX_BACKUP_KEEP=3 do-restore >/dev/null
 check "the backup being restored survives the safety backup's pruning" "0" "$(status test -f "${data}/flux/backups/${oldest}")"
+check "a finished restore leaves no pending request" "None" "$(bt backups | jout pending)"
+echo "{\"backup\": \"${oldest}\", \"tries\": 2}" >"${data}/flux/restore-pending.json"
+check "a request that already failed twice is given up" "restore: given up" "$(bt do-restore | grep -o 'restore: given up')"
+check "and removed" "None" "$(bt backups | jout pending)"
 # A link in the data is left out of a backup, and the backup restores.
 ln -sf /etc/passwd "${data}/Mods/evil" 2>/dev/null || true
 check "a backup with a link in the data is made" "1" "$(bt backup linky force | grep -c 'backup (linky)')"

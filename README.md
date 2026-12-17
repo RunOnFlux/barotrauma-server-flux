@@ -123,6 +123,10 @@ owner made in the game's own settings screen survives.
 
 ## Versions
 
+- **1.0.2**: backups keep the local mods only while they are small (`FLUX_BACKUP_MODS_MAX_MB`, default 100; the mod list is always in) and
+  the backup list no longer decompresses every archive; Workshop mods live on the node's local volume (the game's folder is a link to
+  it) instead of being copied into the synced data volume; a restore request survives a kill (two tries); the panel's
+  backup says when mods were left out.
 - **1.0.1**: a mod zip can no longer write outside its folder (`Mod//abs/path`); the roster survives the log being
   emptied and `status` reads the log incrementally; `docker stop` during a failing SteamCMD is a clean stop; clearing
   `BT_PASSWORD` in the deployment opens the server; panel saves are serialised (flock); daily restart across DST;
